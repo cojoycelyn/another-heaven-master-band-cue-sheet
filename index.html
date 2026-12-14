@@ -2756,5 +2756,73 @@ setTimeout(() => startFollowerSession(codeFromUrl), 400);
 }
 });
 </script>
+   Here is the English version of that add-on code. Paste it right above `</body>` at the bottom of your `index.html` file and commit the changes:
+
+```html
+<style>
+  /* Compact mode when control buttons are hidden */
+  body.hide-controls .transport-btns,
+  body.hide-controls .song-title-input,
+  body.hide-controls #tapBpmBtn,
+  body.hide-controls #bpmInput {
+    display: none !important;
+  }
+
+  /* Keep remaining bar counter, beat dots, chord box, and sync bar tight on mobile */
+  body.hide-controls header {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+  body.hide-controls .song-meta {
+    gap: 4px;
+  }
+  body.hide-controls .control-pill:has(#bpmInput) {
+    display: none !important;
+  }
+
+  /* Floating button to toggle controls on/off */
+  #toggleControlsFab {
+    position: fixed;
+    bottom: 14px;
+    right: 14px;
+    z-index: 9999;
+    background: #0284c7;
+    color: #ffffff;
+    border: 1.5px solid rgba(255, 255, 255, 0.35);
+    border-radius: 999px;
+    padding: 8px 14px;
+    font-size: 12px;
+    font-weight: 800;
+    box-shadow: 0 4px 14px rgba(2, 132, 199, 0.45);
+    cursor: pointer;
+  }
+  #toggleControlsFab:active {
+    transform: scale(0.95);
+  }
+</style>
+
+<script>
+(function () {
+  const fab = document.createElement('button');
+  fab.id = 'toggleControlsFab';
+  fab.type = 'button';
+  document.body.appendChild(fab);
+
+  function setControlsHidden(hidden) {
+    document.body.classList.toggle('hide-controls', hidden);
+    fab.textContent = hidden ? '🎛️ Show Controls' : '🙈 Hide Controls';
+  }
+
+  fab.addEventListener('click', () => {
+    const isCurrentlyHidden = document.body.classList.contains('hide-controls');
+    setControlsHidden(!isCurrentlyHidden);
+  });
+
+  // Auto-hide on mobile screens (<= 768px) by default; show on desktop by default
+  setControlsHidden(window.innerWidth <= 768);
+})();
+</script>
+
+```
 
 </body></html>
