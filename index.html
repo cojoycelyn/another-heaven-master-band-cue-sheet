@@ -3,6 +3,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>另一个天堂 (Another Heaven) — Live Band Rehearsal Cue Sheet</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 :root, [data-theme="light"] {
 --bg: #f8fafc;
@@ -116,6 +117,91 @@ outline: none;
 .control-pill input[type="number"] {
 width: 42px;
 text-align: center;
+}
+
+/* Live Sync Cluster */
+.sync-cluster {
+display: flex;
+align-items: center;
+gap: 5px;
+background: var(--surface-alt);
+border: 1.5px solid var(--border-strong);
+padding: 3px 8px;
+border-radius: 9px;
+font-size: 12px;
+font-weight: 800;
+}
+
+.sync-cluster.host-active {
+background: #eff6ff;
+border-color: #2563eb;
+color: #1e40af;
+}
+
+[data-theme="dark"] .sync-cluster.host-active {
+background: #172554;
+border-color: #3b82f6;
+color: #93c5fd;
+}
+
+.sync-cluster.follower-active {
+background: #ecfdf5;
+border-color: #10b981;
+color: #065f46;
+}
+
+[data-theme="dark"] .sync-cluster.follower-active {
+background: #064e3b;
+border-color: #34d399;
+color: #a7f3d0;
+}
+
+.sync-status-dot {
+width: 8px;
+height: 8px;
+border-radius: 50%;
+background: #94a3b8;
+display: inline-block;
+}
+
+.sync-status-dot.online {
+background: #10b981;
+box-shadow: 0 0 8px #10b981;
+}
+
+.sync-status-dot.connecting {
+background: #f59e0b;
+animation: pulseBadge 0.6s infinite alternate;
+}
+
+.sync-room-code {
+font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+font-weight: 900;
+font-size: 12px;
+padding: 2px 6px;
+border-radius: 5px;
+background: rgba(15, 23, 42, 0.1);
+color: inherit;
+user-select: all;
+}
+
+.follower-banner {
+display: none;
+background: #059669;
+color: #ffffff;
+text-align: center;
+font-size: 12px;
+font-weight: 800;
+padding: 4px 10px;
+letter-spacing: 0.02em;
+z-index: 29;
+}
+
+body.is-follower .follower-banner {
+display: flex;
+align-items: center;
+justify-content: center;
+gap: 10px;
 }
 
 /* Visual 4-Beat Metronome + Bar Counter */
@@ -1024,6 +1110,11 @@ flex-wrap: wrap;
 
 <div class="drag-tooltip" id="dragTooltip" style="display: none;">Bar 1 → 5</div>
 
+<div class="follower-banner" id="followerBanner">
+<span>📡 LIVE SYNCED TO HOST — Screen, playhead &amp; scrolling controlled by Band Leader</span>
+<button class="btn-neutral" id="leaveSyncBannerBtn" style="padding:2px 8px; font-size:11px;">Disconnect</button>
+</div>
+
 <div class="countin-overlay" id="countinOverlay">
 <div class="countin-num" id="countinNum">1</div>
 <div class="countin-label">Visual Count-In (4 Beats)</div>
@@ -1054,6 +1145,17 @@ flex-wrap: wrap;
 <span style="font-size:10px; font-weight:800; color:var(--text-muted);">CHORD</span>
 <span class="now-chord" id="nowChordDisplay">Db</span>
 <span class="next-chord" id="nextChordDisplay">→ Ab/C</span>
+</div>
+
+<!-- Live Host / Follower Sync Controls -->
+<div class="sync-cluster" id="syncCluster" title="Real-time screen & playback sync across all bandmates' phones/iPads">
+<span class="sync-status-dot" id="syncStatusDot"></span>
+<span id="syncStatusText">Sync: OFF</span>
+<span class="sync-room-code" id="syncRoomCode" style="display:none;"></span>
+<button class="btn-neutral" id="startHostBtn" style="padding:3px 7px; font-size:11px;">👑 Host</button>
+<button class="btn-neutral" id="joinFollowBtn" style="padding:3px 7px; font-size:11px;">📲 Follow</button>
+<button class="btn-neutral" id="copySyncLinkBtn" style="padding:3px 7px; font-size:11px; display:none;">🔗 Copy Link</button>
+<button class="btn-neutral" id="stopSyncBtn" style="padding:3px 7px; font-size:11px; display:none;">✕</button>
 </div>
 </div>
 
@@ -1493,6 +1595,320 @@ const playheadEl = document.getElementById("playhead");
 const lyricsScrollEl = document.getElementById("lyricsScroll");
 const currentSectionBadgeEl = document.getElementById("currentSectionBadge");
 
+/* =========================================================================
+   PEER-TO-PEER HOST / FOLLOWER REAL-TIME SYNC ENGINE (PeerJS)
+   ========================================================================= */
+const syncClusterEl = document.getElementById("syncCluster");
+const syncStatusDotEl = document.getElementById("syncStatusDot");
+const syncStatusTextEl = document.getElementById("syncStatusText");
+const syncRoomCodeEl = document.getElementById("syncRoomCode");
+const startHostBtn = document.getElementById("startHostBtn");
+const joinFollowBtn = document.getElementById("joinFollowBtn");
+const copySyncLinkBtn = document.getElementById("copySyncLinkBtn");
+const stopSyncBtn = document.getElementById("stopSyncBtn");
+const leaveSyncBannerBtn = document.getElementById("leaveSyncBannerBtn");
+
+let syncRole = "NONE"; // "NONE" | "HOST" | "FOLLOWER"
+let peerInstance = null;
+let hostRoomCode = "";
+let followerConnections = []; // Host keeps list of connected DataConnections
+let hostConn = null; // Follower's DataConnection to Host
+let heartbeatTimer = null;
+let scrollBroadcastTimeout = null;
+let ignoreRemoteScrollEvent = false;
+let countInTimerId = null;
+
+function generateRoomCode() {
+const num = Math.floor(1000 + Math.random() * 9000);
+return `AH-${num}`;
+}
+
+function getPeerIdFromCode(code) {
+const clean = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+return `another-heaven-cue-${clean}`;
+}
+
+function updateSyncUI() {
+syncClusterEl.classList.remove("host-active", "follower-active");
+document.body.classList.toggle("is-follower", syncRole === "FOLLOWER");
+
+if (syncRole === "NONE") {
+syncStatusDotEl.className = "sync-status-dot";
+syncStatusTextEl.textContent = "Sync: OFF";
+syncRoomCodeEl.style.display = "none";
+startHostBtn.style.display = "inline-flex";
+joinFollowBtn.style.display = "inline-flex";
+copySyncLinkBtn.style.display = "none";
+stopSyncBtn.style.display = "none";
+} else if (syncRole === "HOST") {
+syncClusterEl.classList.add("host-active");
+const activeCount = followerConnections.filter(c => c.open).length;
+syncStatusDotEl.className = "sync-status-dot online";
+syncStatusTextEl.textContent = `HOST (${activeCount} connected)`;
+syncRoomCodeEl.textContent = hostRoomCode;
+syncRoomCodeEl.style.display = "inline-block";
+startHostBtn.style.display = "none";
+joinFollowBtn.style.display = "none";
+copySyncLinkBtn.style.display = "inline-flex";
+stopSyncBtn.style.display = "inline-flex";
+} else if (syncRole === "FOLLOWER") {
+syncClusterEl.classList.add("follower-active");
+const isOpen = hostConn && hostConn.open;
+syncStatusDotEl.className = "sync-status-dot " + (isOpen ? "online" : "connecting");
+syncStatusTextEl.textContent = isOpen ? "FOLLOWING" : "Connecting...";
+syncRoomCodeEl.textContent = hostRoomCode;
+syncRoomCodeEl.style.display = "inline-block";
+startHostBtn.style.display = "none";
+joinFollowBtn.style.display = "none";
+copySyncLinkBtn.style.display = "none";
+stopSyncBtn.style.display = "inline-flex";
+}
+}
+
+function buildSyncPayload(eventType, extra = {}) {
+const maxLyricScroll = Math.max(1, lyricsScrollEl.scrollHeight - lyricsScrollEl.clientHeight);
+const lyricScrollRatio = Math.min(1, Math.max(0, lyricsScrollEl.scrollTop / maxLyricScroll));
+return {
+type: eventType,
+ts: Date.now(),
+isPlaying,
+isCountingIn,
+currentBarFloat,
+startBookmarkBar,
+loopSectionEnabled,
+countInEnabled,
+bpm: parseFloat(bpmInputEl.value) || 71,
+lyricScrollRatio,
+...extra
+};
+}
+
+function broadcastToFollowers(eventType, extra = {}) {
+if (syncRole !== "HOST" || followerConnections.length === 0) return;
+const payload = buildSyncPayload(eventType, extra);
+followerConnections.forEach(conn => {
+if (conn.open) {
+try { conn.send(payload); } catch (e) {}
+}
+});
+}
+
+function applyRemoteSyncState(msg) {
+if (syncRole !== "FOLLOWER" || !msg) return;
+
+// Update full song arrangement if Host edited & saved
+if (msg.songData) {
+songData = msg.songData;
+sortArrangementData(songData);
+renderAll();
+}
+
+// Sync BPM & settings
+if (typeof msg.bpm === "number" && parseFloat(bpmInputEl.value) !== msg.bpm) {
+bpmInputEl.value = msg.bpm;
+songData.bpm = msg.bpm;
+}
+if (typeof msg.startBookmarkBar === "number") {
+startBookmarkBar = msg.startBookmarkBar;
+setStartBtn.textContent = `📍 Start: Bar ${startBookmarkBar}`;
+}
+if (typeof msg.loopSectionEnabled === "boolean" && loopSectionEnabled !== msg.loopSectionEnabled) {
+loopSectionEnabled = msg.loopSectionEnabled;
+loopBtn.textContent = loopSectionEnabled ? "🔁 Loop: ON" : "🔁 Loop: OFF";
+loopBtn.classList.toggle("active", loopSectionEnabled);
+}
+if (typeof msg.countInEnabled === "boolean" && countInEnabled !== msg.countInEnabled) {
+countInEnabled = msg.countInEnabled;
+countInBtn.textContent = countInEnabled ? "⏱️ Count-In: ON" : "⏱️ Count-In: OFF";
+countInBtn.classList.toggle("active", countInEnabled);
+}
+
+// Handle Count-in overlay
+if (msg.type === "COUNT_IN" && typeof msg.count === "number") {
+isCountingIn = true;
+countinNumEl.textContent = msg.count;
+countinOverlay.classList.add("show");
+return;
+} else if (!msg.isCountingIn) {
+isCountingIn = false;
+countinOverlay.classList.remove("show");
+}
+
+// Handle Play / Pause / Jump / Heartbeat drift correction
+const wasPlaying = isPlaying;
+isPlaying = !!msg.isPlaying;
+
+if (typeof msg.currentBarFloat === "number") {
+const drift = Math.abs(currentBarFloat - msg.currentBarFloat);
+if (!isPlaying || msg.type !== "HEARTBEAT" || drift > 0.08) {
+currentBarFloat = msg.currentBarFloat;
+}
+}
+
+if (isPlaying && !wasPlaying) {
+lastTimestamp = null;
+playBtn.textContent = "❚❚ Pause";
+playBtn.classList.add("playing");
+requestAnimationFrame(tick);
+} else if (!isPlaying && wasPlaying) {
+playBtn.textContent = "▶ Play";
+playBtn.classList.remove("playing");
+beatDotEls.forEach(d => d.classList.remove("active-downbeat", "active-beat"));
+}
+
+updateVisualPosition(msg.type === "JUMP" || msg.type === "RESET" || msg.type === "FULL_SYNC");
+
+// Sync manual vertical scroll of lyrics panel when Host scrolls
+if (typeof msg.lyricScrollRatio === "number" && (msg.type === "SCROLL" || msg.type === "FULL_SYNC")) {
+const maxLyricScroll = Math.max(0, lyricsScrollEl.scrollHeight - lyricsScrollEl.clientHeight);
+ignoreRemoteScrollEvent = true;
+lyricsScrollEl.scrollTop = msg.lyricScrollRatio * maxLyricScroll;
+setTimeout(() => { ignoreRemoteScrollEvent = false; }, 120);
+}
+}
+
+function startHostSession() {
+if (typeof Peer === "undefined") {
+alert("PeerJS library is still loading or blocked by offline mode. Check your internet connection and try again.");
+return;
+}
+stopSyncSession();
+hostRoomCode = generateRoomCode();
+syncRole = "HOST";
+updateSyncUI();
+
+peerInstance = new Peer(getPeerIdFromCode(hostRoomCode), { debug: 1 });
+
+peerInstance.on("open", () => {
+updateSyncUI();
+// Update URL hash so sharing the URL automatically includes the room code
+window.history.replaceState(null, "", `#sync=${hostRoomCode}`);
+});
+
+peerInstance.on("connection", conn => {
+followerConnections.push(conn);
+conn.on("open", () => {
+updateSyncUI();
+// Send complete song data + current playback state to newly joined bandmate
+conn.send(buildSyncPayload("FULL_SYNC", { songData }));
+});
+conn.on("close", () => {
+followerConnections = followerConnections.filter(c => c !== conn);
+updateSyncUI();
+});
+conn.on("error", () => {
+followerConnections = followerConnections.filter(c => c !== conn);
+updateSyncUI();
+});
+});
+
+peerInstance.on("error", err => {
+alert("Host Sync notice: " + err.message);
+stopSyncSession();
+});
+
+// Periodic heartbeat every 1.2s during playback so late joiners or drifting phones stay locked
+heartbeatTimer = setInterval(() => {
+if (syncRole === "HOST" && isPlaying) {
+broadcastToFollowers("HEARTBEAT");
+}
+}, 1200);
+}
+
+function startFollowerSession(inputCode) {
+if (typeof Peer === "undefined") {
+alert("PeerJS library is still loading or blocked by offline mode. Check your internet connection.");
+return;
+}
+const code = (inputCode || prompt("Enter the Host Room Code (e.g., AH-1234):"))?.trim().toUpperCase();
+if (!code) return;
+
+stopSyncSession();
+hostRoomCode = code.startsWith("AH-") ? code : `AH-${code}`;
+syncRole = "FOLLOWER";
+updateSyncUI();
+
+peerInstance = new Peer({ debug: 1 });
+
+peerInstance.on("open", () => {
+hostConn = peerInstance.connect(getPeerIdFromCode(hostRoomCode), { reliable: true });
+
+hostConn.on("open", () => {
+updateSyncUI();
+});
+
+hostConn.on("data", data => {
+applyRemoteSyncState(data);
+});
+
+hostConn.on("close", () => {
+alert("Disconnected from Host session.");
+stopSyncSession();
+});
+
+hostConn.on("error", err => {
+alert("Connection error: " + err.message);
+stopSyncSession();
+});
+});
+
+peerInstance.on("error", err => {
+alert("Could not connect to room " + hostRoomCode + ": " + err.message);
+stopSyncSession();
+});
+}
+
+function stopSyncSession() {
+if (heartbeatTimer) {
+clearInterval(heartbeatTimer);
+heartbeatTimer = null;
+}
+followerConnections.forEach(c => { try { c.close(); } catch (e) {} });
+followerConnections = [];
+if (hostConn) {
+try { hostConn.close(); } catch (e) {}
+hostConn = null;
+}
+if (peerInstance) {
+try { peerInstance.destroy(); } catch (e) {}
+peerInstance = null;
+}
+syncRole = "NONE";
+hostRoomCode = "";
+if (window.location.hash.startsWith("#sync=")) {
+window.history.replaceState(null, "", window.location.pathname + window.location.search);
+}
+updateSyncUI();
+}
+
+startHostBtn.onclick = startHostSession;
+joinFollowBtn.onclick = () => startFollowerSession();
+stopSyncBtn.onclick = stopSyncSession;
+leaveSyncBannerBtn.onclick = stopSyncSession;
+
+copySyncLinkBtn.onclick = async () => {
+const shareUrl = `${window.location.origin}${window.location.pathname}#sync=${hostRoomCode}`;
+try {
+await navigator.clipboard.writeText(shareUrl);
+const orig = copySyncLinkBtn.textContent;
+copySyncLinkBtn.textContent = "✅ Copied!";
+setTimeout(() => { copySyncLinkBtn.textContent = orig; }, 1800);
+} catch (e) {
+prompt("Copy and send this link to your bandmates:", shareUrl);
+}
+};
+
+// Broadcast manual lyric panel scrolling when Host scrolls
+lyricsScrollEl.addEventListener("scroll", () => {
+if (syncRole !== "HOST" || ignoreRemoteScrollEvent) return;
+if (scrollBroadcastTimeout) clearTimeout(scrollBroadcastTimeout);
+scrollBroadcastTimeout = setTimeout(() => {
+broadcastToFollowers("SCROLL");
+}, 60);
+}, { passive: true });
+
+/* ========================================================================= */
+
 function saveToStorage() {
 localStorage.setItem("anotherHeavenCueV4", JSON.stringify(songData));
 }
@@ -1581,6 +1997,7 @@ if (wasMoved) {
 sortArrangementData(songData);
 saveToStorage();
 renderAll();
+broadcastToFollowers("FULL_SYNC", { songData });
 } else {
 jumpToBar(item.startBar);
 }
@@ -1603,6 +2020,7 @@ item.bar = barSlots[idx];
 });
 saveToStorage();
 renderAll();
+broadcastToFollowers("FULL_SYNC", { songData });
 }
 
 function renderAll() {
@@ -1689,6 +2107,7 @@ if (updated !== null && updated.trim() !== "") {
 ch.chord = updated.trim();
 saveToStorage();
 renderAll();
+broadcastToFollowers("FULL_SYNC", { songData });
 }
 });
 
@@ -1730,6 +2149,7 @@ if (updatedLabel !== null && updatedLabel.trim() !== "") {
 blk.label = updatedLabel.trim();
 saveToStorage();
 renderAll();
+broadcastToFollowers("FULL_SYNC", { songData });
 }
 });
 
@@ -1813,6 +2233,7 @@ updateVisualPosition(false);
 function jumpToBar(barNum) {
 currentBarFloat = Math.max(1, Math.min(songData.totalBars + 0.99, barNum));
 updateVisualPosition(true);
+broadcastToFollowers("JUMP");
 }
 
 function updateVisualPosition(forceScroll) {
@@ -1894,7 +2315,9 @@ if (activeLyricIndex >= 0) {
 const activeEl = document.getElementById(`lyric-${activeLyricIndex}`);
 if (activeEl) {
 activeEl.classList.add("active");
+ignoreRemoteScrollEvent = true;
 activeEl.scrollIntoView({ behavior: "auto", block: "center" });
+setTimeout(() => { ignoreRemoteScrollEvent = false; }, 100);
 }
 }
 }
@@ -1916,6 +2339,7 @@ const prevSec = songData.sections.find(s => prevBarFloat >= s.startBar && prevBa
 if (prevSec && currentBarFloat >= prevSec.endBar) {
 currentBarFloat = prevSec.startBar;
 updateVisualPosition(true);
+broadcastToFollowers("JUMP");
 requestAnimationFrame(tick);
 return;
 }
@@ -1927,6 +2351,7 @@ currentBarFloat = startBookmarkBar;
 playBtn.textContent = "▶ Play";
 playBtn.classList.remove("playing");
 updateVisualPosition(true);
+broadcastToFollowers("RESET");
 return;
 }
 
@@ -1940,6 +2365,7 @@ isPlaying = true;
 lastTimestamp = null;
 playBtn.textContent = "❚❚ Pause";
 playBtn.classList.add("playing");
+broadcastToFollowers("PLAY");
 requestAnimationFrame(tick);
 return;
 }
@@ -1950,19 +2376,23 @@ const beatMs = (60 / bpm) * 1000;
 let count = 1;
 countinNumEl.textContent = count;
 countinOverlay.classList.add("show");
+broadcastToFollowers("COUNT_IN", { count });
 
-const timer = setInterval(() => {
+countInTimerId = setInterval(() => {
 count++;
 if (count <= 4) {
 countinNumEl.textContent = count;
+broadcastToFollowers("COUNT_IN", { count });
 } else {
-clearInterval(timer);
+clearInterval(countInTimerId);
+countInTimerId = null;
 countinOverlay.classList.remove("show");
 isCountingIn = false;
 isPlaying = true;
 lastTimestamp = null;
 playBtn.textContent = "❚❚ Pause";
 playBtn.classList.add("playing");
+broadcastToFollowers("PLAY");
 requestAnimationFrame(tick);
 }
 }, beatMs);
@@ -1977,10 +2407,15 @@ isPlaying = false;
 playBtn.textContent = "▶ Play";
 playBtn.classList.remove("playing");
 beatDotEls.forEach(d => d.classList.remove("active-downbeat", "active-beat"));
+broadcastToFollowers("PAUSE");
 }
 };
 
 resetBtn.onclick = () => {
+if (countInTimerId) {
+clearInterval(countInTimerId);
+countInTimerId = null;
+}
 isPlaying = false;
 isCountingIn = false;
 countinOverlay.classList.remove("show");
@@ -1989,23 +2424,27 @@ playBtn.textContent = "▶ Play";
 playBtn.classList.remove("playing");
 beatDotEls.forEach(d => d.classList.remove("active-downbeat", "active-beat"));
 updateVisualPosition(true);
+broadcastToFollowers("RESET");
 };
 
 setStartBtn.onclick = () => {
 startBookmarkBar = Math.floor(currentBarFloat);
 setStartBtn.textContent = `📍 Start: Bar ${startBookmarkBar}`;
+broadcastToFollowers("STATE");
 };
 
 loopBtn.onclick = () => {
 loopSectionEnabled = !loopSectionEnabled;
 loopBtn.textContent = loopSectionEnabled ? "🔁 Loop: ON" : "🔁 Loop: OFF";
 loopBtn.classList.toggle("active", loopSectionEnabled);
+broadcastToFollowers("STATE");
 };
 
 countInBtn.onclick = () => {
 countInEnabled = !countInEnabled;
 countInBtn.textContent = countInEnabled ? "⏱️ Count-In: ON" : "⏱️ Count-In: OFF";
 countInBtn.classList.toggle("active", countInEnabled);
+broadcastToFollowers("STATE");
 };
 
 focusTrackSelect.onchange = () => {
@@ -2079,6 +2518,7 @@ if (calcBpm >= 40 && calcBpm <= 200) {
 bpmInputEl.value = calcBpm;
 songData.bpm = calcBpm;
 saveToStorage();
+broadcastToFollowers("STATE");
 }
 }
 };
@@ -2120,11 +2560,13 @@ wakeLock = null;
 bpmInputEl.onchange = () => {
 songData.bpm = parseFloat(bpmInputEl.value) || 71;
 saveToStorage();
+broadcastToFollowers("STATE");
 };
 
 songTitleEl.onchange = () => {
 songData.title = songTitleEl.value;
 saveToStorage();
+broadcastToFollowers("FULL_SYNC", { songData });
 };
 
 const editorModal = document.getElementById("editorModal");
@@ -2298,9 +2740,21 @@ songData = draftData;
 saveToStorage();
 editorModal.classList.remove("open");
 renderAll();
+broadcastToFollowers("FULL_SYNC", { songData });
 };
 
 renderAll();
+
+// Auto-join as Follower if opened via Host's shared #sync=AH-XXXX link
+window.addEventListener("load", () => {
+const hash = window.location.hash || "";
+if (hash.startsWith("#sync=")) {
+const codeFromUrl = decodeURIComponent(hash.replace("#sync=", "")).trim();
+if (codeFromUrl) {
+setTimeout(() => startFollowerSession(codeFromUrl), 400);
+}
+}
+});
 </script>
 
 </body></html>
